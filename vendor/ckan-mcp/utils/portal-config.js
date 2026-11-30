@@ -11,13 +11,25 @@ function extractHostname(url) {
     }
 }
 export function getPortalConfig(serverUrl) {
-    const cleanServerUrl = normalizeUrl(serverUrl);
+    const cleanServerUrl = normalizeUrl(stripApiPath(serverUrl));
     const portal = portalsConfig.portals.find((p) => {
         const mainUrl = normalizeUrl(p.api_url);
         const aliases = (p.api_url_aliases || []).map(normalizeUrl);
         return mainUrl === cleanServerUrl || aliases.includes(cleanServerUrl);
     });
     return portal || null;
+}
+/**
+ * Looked up by hostname, not by exact URL: a host that left CKAN has left it for
+ * every path, port and spelling, and the request router already resolves configured
+ * portals by hostname — `https://CATALOG.DATA.GOV:443/` must get the same answer.
+ */
+export function getPortalMigration(serverUrl) {
+    const hostname = extractHostname(serverUrl);
+    if (!hostname)
+        return null;
+    const portal = portalsConfig.portals.find((p) => [p.api_url, ...(p.api_url_aliases || [])].some((url) => extractHostname(url) === hostname));
+    return portal?.migrated ?? null;
 }
 export function getPortalSearchConfig(serverUrl) {
     const portal = getPortalConfig(serverUrl);
@@ -31,8 +43,16 @@ export function isPortalSearchExplicitlyConfigured(serverUrl) {
     const portal = getPortalConfig(serverUrl);
     return portal?.search?.force_text_field !== undefined;
 }
+/**
+ * Drop an API path copied into `server_url` (`.../api/3/action`, `.../api/3`, `.../api`):
+ * the server appends `/api/3/action` itself, so leaving it in doubles the path and the
+ * portal answers 404.
+ */
+export function stripApiPath(serverUrl) {
+    return serverUrl.replace(/\/api(?:\/3(?:\/action)?)?\/?$/i, '');
+}
 export function normalizePortalUrl(serverUrl) {
-    return normalizeUrl(serverUrl);
+    return normalizeUrl(stripApiPath(serverUrl));
 }
 export function getPortalApiUrlForHostname(hostname) {
     const portal = portalsConfig.portals.find((p) => {
@@ -59,6 +79,23 @@ export function getPortalSparqlConfig(serverUrl) {
 export function getPortalApiPath(serverUrl) {
     const portal = getPortalConfig(serverUrl);
     return portal?.api_path || '/api/3/action';
+}
+/**
+ * The action endpoint base a request to `serverUrl` really goes to: configured
+ * portals are routed by hostname, as `makeCkanRequest` does, so a link built from
+ * the caller's spelling can miss the API (data.gov.au answers only under /data).
+ */
+export function getPortalActionBase(serverUrl) {
+    serverUrl = stripApiPath(serverUrl);
+    let base = serverUrl;
+    try {
+        base = getPortalApiUrlForHostname(new URL(serverUrl).hostname) ?? serverUrl;
+    }
+    catch {
+        // Keep the provided URL if parsing fails
+    }
+    base = base.replace(/\/$/, '');
+    return `${base}${getPortalApiPath(base)}`;
 }
 export function requiresMultilingualNormalization(serverUrl) {
     const portal = getPortalConfig(serverUrl);
