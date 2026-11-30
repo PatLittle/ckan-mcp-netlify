@@ -1,8 +1,8 @@
 {
   "repo": "https://github.com/PatLittle/pibs",
-  "commit": "4904f5030eb8187dfae65d1a1d4b764fc4e97a86",
-  "date": "2026-11-01 14:39:37 +0000",
+  "commit": "09ae70af1b1dcfc53de455ee54caf20d25465a44",
+  "date": "2026-11-29 16:40:15 +0000",
   "tool_api_version": "0.2.0",
   "release_stage": "beta",
-  "contract_version": "2026-09-28.6"
+  "contract_version": "2026-11-12.6"
 }
