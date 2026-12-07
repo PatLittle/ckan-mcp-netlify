@@ -5,15 +5,27 @@ import { z } from "zod";
 import { ResponseFormatSchema, ResponseFormat } from "../types.js";
 import { getSparqlConfig } from "../utils/portal-config.js";
 import { validateServerUrl, assertHostnameResolvesSafe, safeFetch } from "../utils/http.js";
-import { truncateText, formatError, jsonToolResult } from "../utils/formatting.js";
+import { truncateText, formatError, jsonToolResult, sanitizeInline } from "../utils/formatting.js";
 const DEFAULT_LIMIT = 25;
 const MAX_LIMIT = 1000;
+const TIMEOUT_MS = 15000;
+const ERROR_HEAD_BYTES = 4 * 1024;
+const MAX_REASON_LENGTH = 300;
+/**
+ * Most a SPARQL answer may weigh, decoded (GHSA-3x8h). The endpoint is caller-chosen and
+ * may ignore LIMIT; output is cut at CHARACTER_LIMIT anyway, so more than this is never
+ * shown. Kept well under the CKAN cap: parsed JSON takes several times its size in
+ * memory, and a Workers isolate has 128 MB.
+ */
+export const SPARQL_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 /**
  * Validates that the query is a SELECT statement.
  * Throws if it contains write operations or no SELECT keyword.
  */
 export function validateSelectQuery(query) {
-    const stripped = query.replace(/#[^\n]*/g, "");
+    // A `#` starts a comment only outside IRIs and string literals: namespace IRIs such as
+    // rdf-schema# end in one, and a PREFIX on the same line as SELECT must not hide it.
+    const stripped = query.replace(/<[^<>"{}|^`\\\s]*>|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|#[^\n]*/g, match => (match.startsWith("#") ? "" : match));
     if (!/\bSELECT\b/i.test(stripped)) {
         throw new Error("Only SELECT queries are supported (not CONSTRUCT, ASK, DESCRIBE, or write operations).");
     }
@@ -41,9 +53,9 @@ export async function querySparqlEndpoint(endpointUrl, query) {
         "User-Agent": "Mozilla/5.0 (compatible; CKAN-MCP-Server/1.0)"
     };
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
-    let response;
+    const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
+        let response;
         if (method === "GET") {
             const getUrl = new URL(endpointUrl);
             getUrl.searchParams.set("query", query);
@@ -71,14 +83,118 @@ export async function querySparqlEndpoint(endpointUrl, query) {
                 }, { httpsOnly: true });
             }
         }
+        // The deadline covers the body too: an endpoint can send its headers and then stall.
+        if (!response.ok) {
+            const reason = await readErrorReason(response, controller.signal);
+            throw new Error(`SPARQL endpoint error (${response.status}): ${response.statusText}${reason ? `: ${reason}` : ""}`);
+        }
+        return (await readCappedJson(response, SPARQL_MAX_RESPONSE_BYTES));
+    }
+    catch (error) {
+        if (error instanceof Error && error.name === "AbortError") {
+            throw new Error(`The endpoint did not answer within ${TIMEOUT_MS / 1000} seconds (timeout). Simplify the query (fewer VALUES, a LIMIT, no OPTIONAL over large sets) or retry later.`, { cause: error });
+        }
+        throw error;
     }
     finally {
         clearTimeout(timeoutId);
     }
-    if (!response.ok) {
-        throw new Error(`SPARQL endpoint error (${response.status}): ${response.statusText}`);
+}
+/**
+ * The first `maxBytes` of a body; the rest is never downloaded. Stops with what it has
+ * when `signal` aborts.
+ */
+async function readHead(response, maxBytes, signal) {
+    const reader = response.body?.getReader();
+    if (!reader)
+        return "";
+    const stop = () => { reader.cancel().catch(() => undefined); };
+    if (signal.aborted)
+        stop();
+    signal.addEventListener("abort", stop, { once: true });
+    const decoder = new TextDecoder();
+    let text = "";
+    let total = 0;
+    try {
+        while (total < maxBytes) {
+            const { done, value } = await reader.read();
+            if (done)
+                break;
+            const chunk = value.subarray(0, maxBytes - total);
+            total += chunk.byteLength;
+            text += decoder.decode(chunk, { stream: true });
+        }
     }
-    return response.json();
+    finally {
+        signal.removeEventListener("abort", stop);
+        await reader.cancel().catch(() => undefined);
+    }
+    return text;
+}
+/**
+ * Parse a body as JSON without ever holding more than `maxBytes` of it. fetch hands over
+ * the stream already decompressed, so a compressed bomb is stopped by the same count.
+ */
+async function readCappedJson(response, maxBytes) {
+    const tooLarge = () => new Error(`SPARQL response too large (over ${maxBytes} bytes). Add a LIMIT or select fewer variables.`);
+    const declared = Number(response.headers?.get?.("content-length"));
+    if (Number.isFinite(declared) && declared > maxBytes) {
+        // Release the body, or the endpoint keeps the connection open after the refusal.
+        await response.body?.cancel().catch(() => undefined);
+        throw tooLarge();
+    }
+    const reader = response.body?.getReader();
+    if (!reader)
+        throw new Error("SPARQL endpoint returned an empty body");
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done)
+            break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw tooLarge();
+        }
+        chunks.push(value);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return JSON.parse(new TextDecoder().decode(bytes));
+}
+/**
+ * The endpoint's own explanation of a failed query, as one short line. Wikidata answers
+ * a parse error with an echo of the (possibly multiline) query and a Java stack trace;
+ * Virtuoso puts the message first. Without it the caller sees only "Bad Request" and retries blind.
+ * HTML pages (gateways, proxies) carry nothing useful and are left out.
+ */
+async function readErrorReason(response, signal) {
+    try {
+        if (/html/i.test(response.headers?.get?.("content-type") ?? ""))
+            return "";
+        const text = await readHead(response, ERROR_HEAD_BYTES, signal);
+        if (!text || /^\s*</.test(text))
+            return "";
+        const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        // Wikidata echoes the query first, one line per query line, then the exception.
+        const line = lines[0]?.startsWith("SPARQL-QUERY:")
+            ? lines.find(l => /^[\w$.]+(?:Exception|Error): /.test(l))
+            : lines[0];
+        if (!line)
+            return "";
+        const reason = line
+            .replace(/^(?:[\w$.]+(?:Exception|Error): )+/, "")
+            .replace(/[\u0000-\u001f\u007f]/g, "");
+        return reason.length > MAX_REASON_LENGTH ? `${reason.slice(0, MAX_REASON_LENGTH)}…` : reason;
+    }
+    catch {
+        return "";
+    }
 }
 export function formatSparqlMarkdown(data, endpointUrl) {
     const vars = data.head.vars;
@@ -90,13 +206,12 @@ export function formatSparqlMarkdown(data, endpointUrl) {
         return md + "_No results_\n";
     }
     // Table header
-    md += `| ${vars.join(" | ")} |\n`;
+    md += `| ${vars.map(sanitizeInline).join(" | ")} |\n`;
     md += `| ${vars.map(() => "---").join(" | ")} |\n`;
     // Table rows
     for (const row of bindings) {
         const cells = vars.map(v => {
-            const val = row[v]?.value ?? "";
-            return val.replace(/\|/g, "\\|");
+            return sanitizeInline(row[v]?.value ?? "");
         });
         md += `| ${cells.join(" | ")} |\n`;
     }
