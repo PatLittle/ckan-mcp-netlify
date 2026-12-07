@@ -38,15 +38,31 @@ export function truncateJson(obj, limit = CHARACTER_LIMIT) {
     const data = structuredClone(obj);
     for (const key of SHRINKABLE_KEYS) {
         if (Array.isArray(data[key]) && data[key].length > 0) {
-            const originalCount = data[key].length;
+            const original = data[key];
+            const originalCount = original.length;
             data['_truncated'] = true;
             data['_original_count'] = originalCount;
-            while (data[key].length > 0) {
-                data[key].pop();
-                json = JSON.stringify(data);
-                if (json.length <= limit)
-                    return json;
+            // Binary search for the largest fitting prefix: re-serializing after every
+            // single removal is quadratic, and lets a few MB from a hostile portal
+            // block the event loop for seconds (GHSA-w3gp-3hrh-v465).
+            let low = 0;
+            let high = originalCount - 1;
+            let best = null;
+            while (low <= high) {
+                const mid = Math.floor((low + high) / 2);
+                data[key] = original.slice(0, mid);
+                const candidate = JSON.stringify(data);
+                if (candidate.length <= limit) {
+                    best = candidate;
+                    low = mid + 1;
+                }
+                else {
+                    high = mid - 1;
+                }
             }
+            if (best !== null)
+                return best;
+            data[key] = [];
         }
     }
     // Last resort: a valid object saying so, instead of a string cut mid-value.
@@ -90,6 +106,48 @@ export function formatError(message, asJson) {
     return asJson
         ? JSON.stringify({ error: message, _error: true }, null, 2)
         : message;
+}
+/**
+ * Render a short portal-provided string (title, name, field id, label) inside a markdown
+ * line — heading, bullet or table cell.
+ *
+ * Two characters carry structure and must not survive: a newline ends the construct and
+ * lets the portal open a line of its own, which reads to an agent exactly like one this
+ * server wrote; a pipe adds a cell and shifts every later value under the wrong header.
+ *
+ * For free text (notes, description) use `wrapUntrusted` instead — a fence says "this is
+ * data" in a way escaping cannot.
+ */
+export function sanitizeInline(text) {
+    return String(text ?? '')
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/\|/g, '\\|')
+        // A backtick escapes an inline code span, so a value rendered as `${...}` could
+        // close it and emit live markdown on the same line. Same substitution
+        // `wrapUntrusted` uses for fences (U+02BC, not a backtick).
+        .replace(/`/g, 'ʼ');
+}
+/**
+ * A Markdown link from portal-provided text and URL (GHSA-r5rr). A bracket in the text
+ * would close the link and open one of the portal's; a parenthesis in the URL would end
+ * the target early. A URL that is not http(s) leaves the text alone, without a link.
+ */
+export function markdownLink(text, url) {
+    // Backslashes too, or `\]` becomes `\\]`: a literal backslash, then a live bracket.
+    // Before sanitizeInline, whose `\|` must keep its single backslash.
+    const label = sanitizeInline(String(text ?? '').replace(/[\\[\]]/g, '\\$&'));
+    let parsed;
+    try {
+        parsed = new URL(String(url ?? ''));
+    }
+    catch {
+        return label;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+        return label;
+    // `|` survives URL parsing and would add a table cell.
+    const href = parsed.href.replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/\|/g, '%7C');
+    return `[${label}](${href})`;
 }
 /**
  * Wrap portal-provided free text (notes/description) — which is attacker-influenced —
